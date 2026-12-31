@@ -1,0 +1,771 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#000000" />
+<title>Digit Portrait</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; touch-action: none; }
+  .vignette {
+    position: fixed; inset: 0; pointer-events: none;
+  
+    background: radial-gradient(110% 85% at 50% 48%, transparent 65%, rgba(0, 0, 0, .35) 88%, rgba(0, 0, 0, .8) 100%);
+  }
+  .grain { position: fixed; inset: -50%; pointer-events: none; opacity: .035; mix-blend-mode: screen; animation: grain .9s steps(6) infinite; }
+  @keyframes grain { 0% { transform: translate(0, 0); } 33% { transform: translate(-3%, 2%); } 66% { transform: translate(2%, -3%); } 100% { transform: translate(0, 0); } }
+  .fade { position: fixed; inset: 0; background: #000; pointer-events: none; transition: opacity 1.8s ease; }
+  .fade.gone { opacity: 0; }
+  #replay {
+    position: fixed; right: max(20px, env(safe-area-inset-right)); bottom: max(20px, env(safe-area-inset-bottom));
+    width: 48px; height: 48px; border-radius: 50%; padding: 0; cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, .28); background: rgba(20, 20, 20, .4);
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    color: #eee; display: grid; place-items: center;
+    opacity: 0; transform: scale(.85); pointer-events: none;
+    transition: opacity .9s ease, transform .9s ease, background .3s;
+  }
+  #replay.show { opacity: .85; transform: scale(1); pointer-events: auto; }
+  #replay:hover { background: rgba(60, 60, 60, .5); }
+  #replay svg { width: 20px; height: 20px; }
+  .bar { position: fixed; left: max(20px, env(safe-area-inset-left)); bottom: max(20px, env(safe-area-inset-bottom)); display: flex; flex-wrap: wrap; gap: 8px; max-width: 70%; z-index: 5; }
+  .bar button { font: 600 15px system-ui, sans-serif; color: #fff; background: rgba(30,30,30,.75); border: 1px solid rgba(255,255,255,.4); border-radius: 24px; padding: 13px 18px; cursor: pointer; }
+  #msg { position: fixed; inset: 40% 24px auto; text-align: center; color: #fff; font: 16px system-ui, sans-serif; }
+  #sky { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 3; }
+  #wish { position: fixed; left: 16px; right: 16px; top: 14%; z-index: 4; pointer-events: none; text-align: center;
+    font: 700 clamp(40px, 10vw, 110px)/1.1 Georgia, serif; color: #ffd76a; text-shadow: 0 0 12px #ff8a00, 0 0 36px #ff3d81, 0 2px 6px #000;
+    opacity: 0; transform: scale(.7); transition: opacity 1.2s, transform 1.2s; }
+  #wish.show { opacity: 1; transform: scale(1); }
+</style>
+<script type="importmap">
+  { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<canvas class="grain" id="grain" width="256" height="256"></canvas>
+<div class="vignette"></div>
+<div class="fade" id="fade"></div>
+<div class="bar"><button id="pick">Change picture</button><button id="reset" hidden>Original picture</button></div>
+<input id="file" type="file" accept="image/*" hidden>
+<div id="msg"></div>
+<canvas id="sky"></canvas>
+<div id="wish">Happy New Year</div>
+<button id="replay" aria-label="Replay">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" />
+  </svg>
+</button>
+<script>
+  const file = document.getElementById('file'), msg = document.getElementById('msg');
+  document.getElementById('pick').onclick = () => file.click();
+  const reset = document.getElementById('reset');
+  try { reset.hidden = !localStorage.getItem('photo'); } catch (e) {}
+  reset.onclick = () => { localStorage.removeItem('photo'); localStorage.removeItem('focus'); location.reload(); };
+  file.onchange = () => {
+    const f = file.files[0]; if (!f) return;
+    const im = new Image(), url = URL.createObjectURL(f);
+    im.onload = () => {
+      const k = Math.min(1, 1000 / Math.max(im.width, im.height)), c = document.createElement('canvas');
+      c.width = Math.round(im.width * k); c.height = Math.round(im.height * k);
+      c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+      try { localStorage.setItem('photo', c.toDataURL('image/jpeg', 0.9)); localStorage.removeItem('focus'); location.reload(); }
+      catch (e) { msg.textContent = 'This browser would not save the picture. Try another browser.'; }
+    };
+    im.onerror = () => { msg.textContent = 'That file could not be opened. Choose a JPG or PNG.'; };
+    im.src = url;
+  };
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+/* ---------------------------------------------------------------
+   A girl's face drawn only with digits, in black and white.
+   The face is painted once (procedurally) at several resolutions;
+   each resolution becomes a layer of numbers. The closer the camera
+   gets to the eye, the smaller the numbers that take over, down to
+   single iris fibres and the edge of the pupil.
+---------------------------------------------------------------- */
+
+const QS = new URLSearchParams(location.search);
+const MOBILE = matchMedia('(pointer: coarse)').matches || Math.min(innerWidth, innerHeight) < 600;
+
+
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, MOBILE ? 1.75 : 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.05, 2000);
+
+/* ---------- seeded random ---------- */
+let seed = 1;
+function reseed(s) { seed = s; }
+function rnd() {
+  seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+/* ---------- the portrait comes from the photo (face.png), in face units: 100 wide ---------- */
+let SAVED = null, FOCUS = [0.5, 0.4];
+try { SAVED = localStorage.getItem('photo'); FOCUS = JSON.parse(localStorage.getItem('focus')) || FOCUS; } catch (e) {}
+const CUSTOM = !!SAVED;
+const PHOTO = await new Promise((ok, fail) => {
+  const im = new Image(); im.onload = () => ok(im); im.onerror = () => { document.getElementById('msg').textContent = 'No picture found. Tap "Change picture" to choose one.'; fail(); };
+  im.src = SAVED || 'WhatsApp Image 2026-12-31 at 04.10.21.jpeg';
+});
+const PX = PHOTO.width / 100;                                   // photo pixels per face unit
+const FACE_W = 100, FACE_H = PHOTO.height / PX;
+const U = (px, py) => [px / PX, py / PX];                       // photo pixel -> face units
+// her right eye (left in the picture) is the one we fly into
+const [ix0, iy0] = U(257.5, 394);
+const IRIS = { x: ix0, y: iy0 };
+const EYE = { x: U(265, 397)[0], y: U(265, 397)[1], w: 79 / PX, R: 18 / PX };
+const OTHER_EYE = U(473, 396);
+const [clx, cly] = U(262, 389.5);                               // the window reflection
+// the opening between the lids, traced on the photo
+const OPEN = [[185, 245], [230, 205], [280, 190], [330, 185], [380, 190], [430, 215], [480, 260], [505, 295],
+  [470, 315], [400, 318], [330, 322], [270, 310], [220, 285]].map(([x, y]) => U(180 + x / 4, 330 + y / 4));
+// her left eye, traced the same way (outer corner first, then the upper lid, then the lower lid)
+const [ox0, oy0] = U(473.75, 396.25);
+const OPEN2 = [[585, 298], [540, 260], [490, 225], [430, 200], [370, 187], [310, 185], [250, 198], [190, 228], [140, 270], [112, 303],
+  [170, 318], [250, 335], [330, 345], [410, 342], [480, 330], [540, 312]].map(([x, y]) => U(390 + x / 4, 330 + y / 4));
+const EYES = [
+  { iris: IRIS, R: EYE.R, open: OPEN, cl: [clx, cly], dir: -1, seed: 33 },
+  { iris: { x: ox0, y: oy0 }, R: 19.5 / PX, open: OPEN2, cl: U(467.5, 390), dir: 1, seed: 34 },
+];
+if (CUSTOM) EYES.length = 0;
+const insidePoly = (poly, x, y) => {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i], [xj, yj] = poly[j];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+};
+// top and bottom of an eye opening at a given x
+const spanAt = (poly, x) => {
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i], [xj, yj] = poly[j];
+    if ((xi <= x) !== (xj <= x)) { const y = yi + (yj - yi) * (x - xi) / (xj - xi); lo = Math.min(lo, y); hi = Math.max(hi, y); }
+  }
+  return [lo, hi];
+};
+
+const grey = (v, a = 1) => `rgba(${v | 0},${v | 0},${v | 0},${a})`;
+
+/* The photo has no detail smaller than a pixel, so for the deep zoom the iris gets
+   real structure painted over it: fibres, crypts, the collarette, the dark limbal ring,
+   a crisp pupil and catchlight, and fine lashes. Light and dark strokes balance out,
+   so the photo's own tones stay the same. */
+function drawEyeDetail(g, eye) {
+  reseed(eye.seed);
+  const R = eye.R, x0 = eye.iris.x, y0 = eye.iris.y, [clx, cly] = eye.cl, OPEN = eye.open;
+  g.save();
+  g.beginPath(); OPEN.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y))); g.closePath(); g.clip();
+  g.beginPath(); g.arc(x0, y0, R * 1.03, 0, Math.PI * 2); g.clip();
+  for (let k = 0; k < 1300; k++) {
+    const a = rnd() * Math.PI * 2, r0 = R * (0.36 + rnd() * 0.08), r1 = R * (0.78 + rnd() * 0.22);
+    const light = rnd() < 0.5, bend = (rnd() - 0.5) * 0.09;
+    g.strokeStyle = light ? grey(255, 0.26 + rnd() * 0.2) : grey(0, 0.22 + rnd() * 0.18);
+    g.lineWidth = 0.006 + rnd() * 0.018;
+    g.beginPath();
+    g.moveTo(x0 + Math.cos(a) * r0, y0 + Math.sin(a) * r0);
+    const am = a + bend, rm = (r0 + r1) / 2;
+    g.quadraticCurveTo(x0 + Math.cos(am) * rm, y0 + Math.sin(am) * rm, x0 + Math.cos(a) * r1, y0 + Math.sin(a) * r1);
+    g.stroke();
+  }
+  for (let k = 0; k < 44; k++) {
+    const a = rnd() * Math.PI * 2, r = R * (0.5 + rnd() * 0.36);
+    g.fillStyle = grey(0, 0.32);
+    g.beginPath(); g.ellipse(x0 + Math.cos(a) * r, y0 + Math.sin(a) * r, 0.04 + rnd() * 0.09, 0.025 + rnd() * 0.04, a, 0, Math.PI * 2); g.fill();
+  }
+  g.strokeStyle = grey(255, 0.35); g.lineWidth = 0.04;
+  g.beginPath();
+  for (let k = 0; k <= 140; k++) {
+    const a = k / 140 * Math.PI * 2, r = R * (0.56 + (rnd() - 0.5) * 0.08);
+    k ? g.lineTo(x0 + Math.cos(a) * r, y0 + Math.sin(a) * r) : g.moveTo(x0 + Math.cos(a) * r, y0 + Math.sin(a) * r);
+  }
+  g.stroke();
+  let rg = g.createRadialGradient(x0, y0, R * 0.8, x0, y0, R * 1.03);
+  rg.addColorStop(0, 'rgba(0,0,0,0)'); rg.addColorStop(0.7, 'rgba(0,0,0,0.6)'); rg.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = rg; g.beginPath(); g.arc(x0, y0, R * 1.03, 0, Math.PI * 2); g.fill();
+  rg = g.createRadialGradient(x0, y0, R * 0.3, x0, y0, R * 0.4);
+  rg.addColorStop(0, 'rgba(0,0,0,1)'); rg.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = rg; g.beginPath(); g.arc(x0, y0, R * 0.4, 0, Math.PI * 2); g.fill();
+  g.fillStyle = '#fff';
+  g.beginPath(); g.ellipse(clx, cly, 0.3, 0.22, -0.4, 0, Math.PI * 2); g.fill();
+  g.restore();
+  // fine lashes along the upper lid, longer toward the outer corner
+  g.lineCap = 'round';
+  const top = OPEN.slice(0, 8);
+  for (let i = 0; i < 140; i++) {
+    const f = rnd() * (top.length - 1), j = Math.floor(f), t = f - j;
+    const x = top[j][0] + (top[j + 1][0] - top[j][0]) * t, y = top[j][1] + (top[j + 1][1] - top[j][1]) * t;
+    const outer = 1 - f / (top.length - 1);
+    const len = (0.5 + 1.1 * outer) * (0.75 + rnd() * 0.5);
+    g.strokeStyle = grey(0, 0.5 + rnd() * 0.3); g.lineWidth = 0.03 + rnd() * 0.035;
+    g.beginPath(); g.moveTo(x, y);
+    g.quadraticCurveTo(x + eye.dir * outer * len * 0.35, y - len * 0.7, x + eye.dir * (outer * len * 0.8 + 0.1), y - len * 0.95);
+    g.stroke();
+  }
+}
+
+/* The nose is bright and flat in the photo, so in digits it melts into the cheeks. Soft
+   shading traced on the photo gives it back its form: shadows down both sides of the bridge,
+   the curved creases around the nose wings, the nostrils, a highlight on the tip and bridge. */
+const NOSE = { x: U(357.5, 0)[0], top: U(0, 395)[1], tip: U(0, 520)[1] };
+function drawNoseDetail(g, ppu) {
+  const P_ = (x, y) => U(x, y);
+  const soft = (pts, w, a, light) => {
+    g.save(); g.lineCap = 'round'; g.lineJoin = 'round';
+    g.strokeStyle = light ? grey(255, a) : grey(0, a); g.lineWidth = w; g.filter = `blur(${w * 0.45 * ppu}px)`;
+    g.beginPath(); pts.map((q) => P_(...q)).forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y))); g.stroke();
+    g.restore();
+  };
+  const blob = (x, y, rx, ry, a, light, ang = 0) => {
+    const [cx, cy] = P_(x, y), gr = g.createRadialGradient(0, 0, 0, 0, 0, 1);
+    gr.addColorStop(0, light ? grey(255, a) : grey(0, a)); gr.addColorStop(1, light ? grey(255, 0) : grey(0, 0));
+    g.save(); g.translate(cx, cy); g.rotate(ang); g.scale(rx / PX, ry / PX);
+    g.fillStyle = gr; g.beginPath(); g.arc(0, 0, 1, 0, Math.PI * 2); g.fill(); g.restore();
+  };
+  // side walls of the bridge, a little darker on her right (picture left), away from the light
+  soft([[333, 410], [328, 450], [322, 488], [312, 515]], 2.6, 0.2);
+  soft([[383, 410], [388, 450], [394, 488], [404, 515]], 2.6, 0.13);
+  // the creases curling round the nose wings
+  soft([[318, 505], [304, 520], [302, 536], [312, 546], [326, 548]], 1.2, 0.42);
+  soft([[398, 505], [412, 520], [414, 536], [404, 546], [390, 548]], 1.2, 0.36);
+  // underside of the tip and the nostrils
+  soft([[326, 543], [342, 548], [357, 546], [372, 548], [390, 543]], 1.4, 0.2);
+  blob(331, 538, 9, 4.2, 0.75, false, 0.15);
+  blob(384, 539, 9, 4.2, 0.7, false, -0.15);
+  blob(357.5, 548, 6, 3, 0.25, false);
+  // round tip and a fine ridge of light down the bridge
+  blob(358, 516, 15, 12, 0.32, true);
+  soft([[357, 405], [357, 450], [358, 490], [358, 508]], 1.0, 0.16, true);
+}
+
+/* Paint a box of the portrait into a canvas at the given resolution and
+   return a sampler for it: brightness 0..1 at face coordinates. */
+function paint(box, pxPerUnit, detail) {
+  const W = Math.round(box.w * pxPerUnit), H = Math.round(box.h * pxPerUnit);
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.setTransform(pxPerUnit, 0, 0, pxPerUnit, -box.x * pxPerUnit, -box.y * pxPerUnit);
+  g.fillStyle = '#000'; g.fillRect(box.x, box.y, box.w, box.h);
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  g.drawImage(PHOTO, 0, 0, FACE_W, FACE_H);
+  EYES.forEach((e) => drawEyeDetail(g, e));               // both eyes get the same detail, on every layer
+  if (!CUSTOM) drawNoseDetail(g, pxPerUnit);
+  const data = g.getImageData(0, 0, W, H).data;
+  const sampler = (x, y) => {
+    const px = Math.min(W - 1, Math.max(0, Math.round((x - box.x) * pxPerUnit)));
+    const py = Math.min(H - 1, Math.max(0, Math.round((y - box.y) * pxPerUnit)));
+    const i = (py * W + px) * 4;
+    return (0.3 * data[i] + 0.59 * data[i + 1] + 0.11 * data[i + 2]) / 255;
+  };
+  // the colour at a spot, scaled to full strength (brightness is handled separately) and a bit richer
+  sampler.colour = (x, y) => {
+    const px = Math.min(W - 1, Math.max(0, Math.round((x - box.x) * pxPerUnit)));
+    const py = Math.min(H - 1, Math.max(0, Math.round((y - box.y) * pxPerUnit)));
+    const i = (py * W + px) * 4, c = [data[i], data[i + 1], data[i + 2]];
+    const max = Math.max(1, ...c), mean = (c[0] + c[1] + c[2]) / 3;
+    return c.map((v) => Math.min(1, Math.max(0, mean + (v - mean) * 1.25) / max));
+  };
+  sampler.canvas = c;
+  return sampler;
+}
+
+/* ---------- layers of digits ---------- */
+// each layer: where it lives, how far apart the digits are, and which canvas it reads
+const L1BOX = { x: 12, y: 8, w: 76, h: 112 };
+// the fine eye layer reaches past the screen edges in the eye shot (taller on phones)
+const TALL = innerHeight > innerWidth;
+const sm = (a, b, x) => { const t = THREE.MathUtils.clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+// a fine band of digits across both eyes, for the final close-up
+const EYES_X0 = Math.min(...OPEN.map((p) => p[0])) - 5, EYES_X1 = Math.max(...OPEN2.map((p) => p[0])) + 5;
+const EYES_MID = CUSTOM ? { x: FOCUS[0] * FACE_W, y: FOCUS[1] * FACE_H } : { x: (EYES_X0 + EYES_X1) / 2, y: (EYE.y + oy0) / 2 };
+const L3R = EYE.R * 1.12;
+/* Digits keep one size on screen for the whole zoom. The zoom path is known in advance, so
+   the layers are planned from it: every time the camera gets r times closer, a new layer with
+   digits r times smaller (r times denser) fades in exactly as the old one fades out. Each
+   layer only covers what is on screen from the moment it arrives until the end. */
+camera.aspect = innerWidth / innerHeight; camera.fov = camera.aspect < 1 ? 42 : 35;
+const ZOOM_FROM = { x: 50, y: FACE_H / 2 }, ZOOM_BOX0 = [100, FACE_H], ZOOM_BOX1 = CUSTOM ? [42, 30] : [EYES_X1 - EYES_X0 - 4, 14];
+const D0 = fitDistance(ZOOM_BOX0), D1 = fitDistance(ZOOM_BOX1);
+const BUF_H = innerHeight * renderer.getPixelRatio();
+const SCALE0 = BUF_H / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+const DIGIT_PX = MOBILE ? 10 : 12;                          // one readable digit size (device pixels), start to end
+const STEP0 = THREE.MathUtils.clamp(DIGIT_PX * D0 / (1.18 * SCALE0), 0.4, 1.6);
+const N_LEVELS = Math.max(1, Math.ceil(Math.log(D0 / D1) / Math.log(1.5)));
+const RATIO = Math.pow(D0 / D1, 1 / N_LEVELS);              // about 1.4–1.5 per layer
+// what is on screen at a point f (0..1) of the zoom, in face units
+function viewAt(f) {
+  const aim = sm(0, 0.3, f), d = Math.exp(THREE.MathUtils.lerp(Math.log(D0), Math.log(D1), f));
+  const hh = d * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2), hw = hh * camera.aspect;
+  const cx = THREE.MathUtils.lerp(ZOOM_FROM.x, EYES_MID.x, aim), cy = THREE.MathUtils.lerp(ZOOM_FROM.y, EYES_MID.y, aim);
+  return [cx - hw, cy - hh, cx + hw, cy + hh];
+}
+const LAYERS = [{ box: { x: 0, y: 0, w: FACE_W, h: FACE_H }, step: STEP0, ppu: 10 }];
+for (let k = 1; k <= N_LEVELS; k++) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let f = (k - 1) / N_LEVELS; f <= 1.0001; f += 0.01) {
+    const v = viewAt(f); x0 = Math.min(x0, v[0]); y0 = Math.min(y0, v[1]); x1 = Math.max(x1, v[2]); y1 = Math.max(y1, v[3]);
+  }
+  const mx = (x1 - x0) * 0.3, my = (y1 - y0) * 0.3;           // room for the soft hand-over at the edges
+  x0 = Math.max(0, x0 - mx); y0 = Math.max(0, y0 - my); x1 = Math.min(FACE_W, x1 + mx); y1 = Math.min(FACE_H, y1 + my);
+  const step = STEP0 / Math.pow(RATIO, k);
+  LAYERS.push({ box: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, step, ppu: THREE.MathUtils.clamp(3.5 / step, 10, 70) });
+}
+const inBox = (b, x, y) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
+// how much the next, finer layer owns this spot: 1 deep inside, easing to 0 over a wide margin,
+// so a layer never ends in a visible edge
+const coverW = (level, x, y) => {
+  const next = LAYERS[level + 1];
+  if (!next) return 0;
+  if (next.round) return 1 - sm(L3R * 0.7, L3R * 0.98, Math.hypot(x - IRIS.x, y - IRIS.y));
+  const b = next.box;
+  const inside = Math.min(x - b.x, b.x + b.w - x, y - b.y, b.y + b.h - y);
+  return sm(0, Math.min(b.w, b.h) * 0.22, inside);
+};
+
+// a gentle 3D face: an egg-shaped dome, a nose, soft eye sockets
+function depth(x, y) {
+  if (CUSTOM) return 8 * Math.exp(-(((x - 50) / 40) ** 2 + ((y - FACE_H / 2) / (FACE_H * 0.4)) ** 2) * 1.6);
+  const dx = (x - 50) / 31, dy = (y - 62) / 46;
+  let z = 10 * Math.exp(-(dx * dx + dy * dy) * 1.6);        // smooth rounded face, no hard rim
+  // the nose: a ridge that rises from the bridge to a rounded tip, with the two wings beside it
+  { const t = THREE.MathUtils.clamp((y - NOSE.top) / (NOSE.tip - NOSE.top), 0, 1);
+    const fall = y > NOSE.tip ? Math.exp(-(((y - NOSE.tip) / 2.2) ** 2)) : y < NOSE.top ? Math.exp(-(((y - NOSE.top) / 3) ** 2)) : 1;
+    const sx = 1.5 + 1.9 * t * t, h = 1.3 + 3.4 * t * t;
+    z += h * fall * Math.exp(-(((x - NOSE.x) / sx) ** 2));
+    for (const side of [-1, 1]) z += 1.1 * Math.exp(-(((x - NOSE.x - side * 5.6) / 2.2) ** 2) - (((y - NOSE.tip - 1.5) / 2.2) ** 2)); }
+  for (const ex of [EYE.x, OTHER_EYE[0]]) z -= 1.3 * Math.exp(-(((x - ex) ** 2) + ((y - EYE.y) ** 2) * 2) / 22);
+  // the eyeball is round under the lids
+  for (const e of EYES) {
+    const ix = (x - e.iris.x) / e.R, iy = (y - e.iris.y) / e.R;
+    z += 0.5 * Math.sqrt(Math.max(0, 1 - ix * ix - iy * iy));
+  }
+  return z;
+}
+const toWorld = (x, y) => [x - FACE_W / 2, -(y - FACE_H * 0.5), depth(x, y)];
+
+// how much a spot moves with the brows. Measured on the photo: each brow is a dark band around
+// photo y 342-360, the left one over x 250-335, the right one over x 420-550. The brow moves fully,
+// the forehead above eases into it, and the lid skin below carries the motion down to the lashes.
+const BROWS = [{ x: U(292, 0)[0], half: 85 / 2 / PX }, { x: U(485, 0)[0], half: 130 / 2 / PX }];
+const BROW_Y = U(0, 351)[1];
+function browWeight(x, y, inOpening) {
+  let wx = 0;
+  for (const b of BROWS) wx = Math.max(wx, 1 - sm(b.half, b.half + 5, Math.abs(x - b.x)));
+  // full on the brow, then easing out over a long stretch (lid and under the eye), so the skin
+  // stretches and folds evenly and never bunches into a bright line
+  const wy = y < BROW_Y ? sm(BROW_Y - 10, BROW_Y - 2.5, y) : 1 - sm(BROW_Y + 1, BROW_Y + 12, y);
+  return wx * wy;
+}
+/* The upper lid is a real surface: the skin from the crease down to the lash line (with the
+   lashes) slides down over the eye as it closes, stretching as it goes. Each digit on or under
+   the lid knows the crease, the lash line and the opening height above it, and during a blink
+   reads its brightness from where that skin has slid to. */
+const LID_BAND = 2.6, LOW_BAND = 1.6;                                // crease to lash line / lower lash line to cheek
+function lidMap(x, y) {
+  for (const e of EYES) {
+    const xs = e.open.map((q) => q[0]), x0 = Math.min(...xs), x1 = Math.max(...xs);
+    if (x <= x0 || x >= x1) continue;
+    const [t0, t1] = spanAt(e.open, x);
+    if (y >= t0 - LID_BAND && y <= t1 + LOW_BAND) return [t0, t1 - t0, 0, 1 + (x - x0) / (x1 - x0)];
+  }
+  return [0, 0, 0, 0];
+}
+const LIDBOX = { x: Math.min(...OPEN.map((q) => q[0])) - 1, y: Math.min(...OPEN.map((q) => q[1]), ...OPEN2.map((q) => q[1])) - LID_BAND - 1 };
+LIDBOX.w = Math.max(...OPEN2.map((q) => q[0])) + 1 - LIDBOX.x;
+LIDBOX.h = Math.max(...OPEN.map((q) => q[1]), ...OPEN2.map((q) => q[1])) + LOW_BAND + 1 - LIDBOX.y;
+const lidTex = new THREE.CanvasTexture(paint(LIDBOX, 40).canvas);
+lidTex.minFilter = THREE.LinearMipmapLinearFilter; lidTex.generateMipmaps = true;   // blurred levels = smooth stretched skin
+const P = [], S = [], I = [], M = [], W = [], L = [], BR = [], LM = [], COL = [];
+const LID_LUM = Math.pow(0.7, 1.3);                       // the skin of a closed lid
+reseed(2026);
+const rnd2 = (() => { let s = 99; return () => { s = (s * 16807) % 2147483647; return s / 2147483647; }; })();
+LAYERS.forEach((layer, level) => {
+  const sample = paint(layer.box, layer.ppu, layer.detail);
+  const b = layer.box, st = layer.step;
+  let row = 0;
+  for (let y = b.y; y <= b.y + b.h; y += st * 0.92, row++) {
+    for (let x0 = b.x + (row % 2) * st * 0.5; x0 <= b.x + b.w; x0 += st) {
+      const x = x0 + (rnd2() - 0.5) * st * 0.5;                // a little scatter breaks up stripes
+      if (layer.round && Math.hypot(x - IRIS.x, y - IRIS.y) > L3R) continue;
+      const own = level > 0 ? coverW(level - 1, x, y) : 1;     // only where the coarser layer hands over
+      if (own <= 0.001) continue;
+      // inside an eye opening every spot keeps a digit, even the black pupil: the lid needs it to blink
+      let lidV = -1;
+      for (const e of EYES) if (insidePoly(e.open, x, y)) { const [t0, t1] = spanAt(e.open, x); lidV = (y - t0) / (t1 - t0); }
+      const v = sample(x, y);
+      const lm = lidMap(x, y);                                     // on or under an upper lid?
+      if (v < 0.07 && lidV < 0 && !lm[3]) continue;              // black stays empty (except where the lid will slide)
+      const lum = Math.pow(v, 0.9) * (0.92 + rnd2() * 0.16);
+      const edge = Math.min(x, FACE_W - x, y, (FACE_H - y) * 0.7) / 12;   // photo edges melt into black, the neck fades out softly
+      let lumE = lum * Math.min(1, Math.max(0, edge)) ** 1.5;
+      if (EYES.some((e) => Math.hypot(x - e.iris.x, y - e.iris.y) < e.R)) lumE *= 1.55;   // both irises glow a little, the same at every layer
+      if (lumE < 0.03 && lidV < 0 && !lm[3]) continue;      // a little grain, like skin
+      if (v < 0.07) lumE = 0;
+      const w = toWorld(x, y + (rnd2() - 0.5) * st * 0.4);
+      P.push(w[0], w[1], w[2]);
+      COL.push(...sample.colour(x, y));
+      // every digit takes off from beyond the left edge and flies in on the wind
+      S.push(-FACE_W * 0.5 - 15 - rnd2() * 60, w[1] * 0.4 + (rnd2() - 0.5) * 70, w[2] + 10 + rnd2() * 50);
+      // the far (right) side is reached first, so the wave sweeps across the face from right to left
+      const delay = (1 - x / FACE_W) * 0.38 + rnd2() * 0.18;
+      I.push(delay, rnd2(), Math.min(1, lumE), level);
+      M.push(st * 1.18, coverW(level, x, y), Math.floor(rnd2() * 10), level > 0 ? LAYERS[level - 1].step / st : 0);
+      W.push(own);
+      L.push(lidV, LID_LUM * (0.92 + rnd2() * 0.16));
+      LM.push(...lm);
+      BR.push(browWeight(x, y, lidV >= 0));
+    }
+  }
+});
+
+let DIGIT_INK = 0.3;
+function digitAtlas() {
+  const cell = 64, c = document.createElement('canvas');
+  c.width = cell * 10; c.height = cell;
+  const g = c.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
+  g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `700 ${cell * 0.9}px "SF Mono", Menlo, Consolas, "Courier New", monospace`;
+  for (let i = 0; i < 10; i++) g.fillText(String(i), i * cell + cell / 2, cell * 0.54);
+  const px = g.getImageData(0, 0, c.width, c.height).data;
+  let sum = 0; for (let i = 0; i < px.length; i += 4) sum += px[i];
+  DIGIT_INK = sum / (px.length / 4) / 255;              // how much of a cell a digit lights
+  const tex = new THREE.CanvasTexture(c);
+  tex.minFilter = THREE.LinearMipmapLinearFilter; tex.magFilter = THREE.LinearFilter;
+  return tex;
+}
+
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+geo.setAttribute('aStart', new THREE.Float32BufferAttribute(S, 3));
+geo.setAttribute('aInfo', new THREE.Float32BufferAttribute(I, 4));
+geo.setAttribute('aMeta', new THREE.Float32BufferAttribute(M, 4));
+geo.setAttribute('aOwn', new THREE.Float32BufferAttribute(W, 1));
+geo.setAttribute('aLid', new THREE.Float32BufferAttribute(L, 2));
+geo.setAttribute('aBrow', new THREE.Float32BufferAttribute(BR, 1));
+geo.setAttribute('aLidMap', new THREE.Float32BufferAttribute(LM, 4));
+geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 500);
+
+geo.setAttribute('aColor', new THREE.Float32BufferAttribute(COL, 3));
+
+const irisWorld = toWorld(IRIS.x, IRIS.y), iris2World = toWorld(ox0, oy0);
+const uniforms = {
+  uTime: { value: 0 }, uForm: { value: 0 }, uScale: { value: 1000 },
+  uPupil: { value: new THREE.Vector2(irisWorld[0], irisWorld[1]) }, uIrisR: { value: CUSTOM ? 0 : EYE.R },
+  uPupil2: { value: new THREE.Vector2(iris2World[0], iris2World[1]) }, uIrisR2: { value: CUSTOM ? 0 : EYES[1].R },
+  uBlink: { value: 0 }, uBlinkV: { value: 0 }, uBrow: { value: 0 }, uWaveOn: { value: 0 },
+  uDilate: { value: 0 }, uSwirl: { value: 0 },
+  uHand: { value: new THREE.Vector2(DIGIT_PX, DIGIT_PX * RATIO) }, uHand1: { value: new THREE.Vector2(DIGIT_PX, DIGIT_PX * RATIO) },   // one hand-over size for every layer          // pixel size where a finer layer takes over
+  uDigits: { value: digitAtlas() },
+  uLidTex: { value: lidTex }, uLidBox: { value: new THREE.Vector4(LIDBOX.x, LIDBOX.y, LIDBOX.w, LIDBOX.h) }, uFaceH: { value: FACE_H },
+  uDiscK: { value: DIGIT_INK / 0.46 },               // a soft dot lights the same as a digit
+};
+const material = new THREE.ShaderMaterial({
+  uniforms, transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
+  vertexShader: /* glsl */`
+    attribute vec3 aStart; attribute vec4 aInfo; attribute vec4 aMeta; attribute float aOwn; attribute vec2 aLid; attribute float aBrow; attribute vec3 aColor;
+    varying vec3 vColor;
+    uniform float uBrow, uWaveOn;
+    attribute vec4 aLidMap; uniform sampler2D uLidTex; uniform vec4 uLidBox; uniform float uFaceH;
+    uniform float uTime, uForm, uScale, uIrisR, uIrisR2, uDilate, uSwirl, uBlink, uBlinkV;
+    uniform vec2 uPupil, uPupil2, uHand, uHand1;
+    varying float vAlpha; varying float vDigit; varying float vSize; varying float vLum;
+    // the iris lives: the pupil breathes and the fibres drift very slightly (both eyes alike)
+    vec2 iris(vec2 p, vec2 c0, float R) {
+      vec2 d = p - c0; float r = length(d);
+      if (r >= R * 1.02) return p;
+      float pr = R * 0.36, pr2 = pr * (1.0 + uDilate);
+      float nr = r < pr ? r * pr2 / pr : pr2 + (r - pr) * (R - pr2) / (R - pr);
+      float a = uSwirl * (1.0 - r / R);
+      float c = cos(a), s = sin(a);
+      return c0 + mat2(c, s, -s, c) * (d / max(r, 1e-4)) * nr;
+    }
+    void main() {
+      vec3 target = position;
+      target.xy = iris(iris(target.xy, uPupil, uIrisR), uPupil2, uIrisR2);
+      // the brows and the lid skin follow the blink; inside the opening only the part the lid covers moves
+      target.y += aBrow * uBrow;                                        // one smooth field: no gaps open anywhere
+      // the wave: soft ripples roll across the face, lifting the digits toward you as they pass
+      // and making them a little brighter on the crest; a second, slower ripple crosses the first
+      float wa = dot(target.xy, vec2(0.80, 0.60)) * 0.34 - uTime * 1.6;
+      float wb = dot(target.xy, vec2(-0.55, 0.83)) * 0.21 - uTime * 1.05;
+      float wave = (0.65 * sin(wa) + 0.35 * sin(wb)) * uWaveOn;
+      float crest = max(0.0, wave);
+      target.z += wave * 1.1;
+      // the blink: the upper lid sweeps down over the opening, the lower lid rises a little to meet it
+      // The blink is done by the eyelid sheet (a separate set of digits, below). Here the eye
+      // only hides where the lid covers it and takes a soft shadow just under the lid's edge.
+      float lum = aInfo.z, flip = 0.0, edgeGlow = 0.0;
+      if (aLidMap.w > 0.5 && uBlink > 0.001) {
+        vec2 fc = vec2(position.x + 50.0, uFaceH * 0.5 - position.y);
+        float top = aLidMap.x, h = max(aLidMap.y, 0.05);
+        if (fc.y <= top && fc.y > top - 2.2) {
+          vec2 uv = vec2((fc.x - uLidBox.x) / uLidBox.z, 1.0 - (fc.y - uLidBox.y) / uLidBox.w);
+          vec2 uvC = vec2(uv.x, 1.0 - (top + h + 1.3 - uLidBox.y) / uLidBox.w);
+          float smoothSkin = mix(pow(textureLod(uLidTex, uv, 3.4).r, 1.3), pow(textureLod(uLidTex, uvC, 3.4).r, 1.3), 0.75);
+          lum = mix(lum, smoothSkin, smoothstep(0.05, 0.45, uBlink) * smoothstep(top - 2.2, top - 0.7, fc.y));
+        }
+        if (fc.y > top && fc.y < top + h) {
+          float edgeU = top + uBlink * h;
+          lum *= smoothstep(edgeU - 0.06, edgeU + 0.04, fc.y);                        // under the lid: hidden
+          lum *= mix(1.0, mix(0.45, 1.0, smoothstep(0.0, 0.22 * h + 0.1, fc.y - edgeU)), smoothstep(0.0, 0.1, uBlink));
+        }
+      }
+      float p = clamp((uForm - aInfo.x) / 0.35, 0.0, 1.0);
+      float e = 1.0 - pow(1.0 - p, 3.0);
+      // flight: each digit glides along a long arc, swoops up or down on its own, and flutters until it lands
+      vec3 pos = mix(aStart, target, e);
+      float arc = sin(3.14159 * e), ph = aInfo.y * 6.2832;
+      pos.y += arc * (8.0 + 18.0 * aInfo.y) * sin(ph);
+      pos.z += arc * 14.0 * cos(ph);
+      pos.xy += (1.0 - e) * vec2(sin(uTime * 2.3 + ph * 3.0), cos(uTime * 3.1 + ph * 2.0)) * 1.6;
+      vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+      float dist = max(-mv.z, 0.01);
+      float px = aMeta.x * uScale / dist;
+
+      // digits light up as they take off
+      lum *= 1.0 + 0.4 * crest - 0.12 * max(0.0, -wave);     // bright crests, soft troughs
+      float alpha = max(lum, 0.35) * smoothstep(0.0, 0.08, p) * mix(0.9, 1.0, e) * mix(1.0, lum / max(lum, 0.35), e);     // visible all through the flight
+      vec2 handOut = aInfo.w > 0.5 ? uHand1 : uHand;                       // when this layer gives way
+      vec2 handIn = aInfo.w > 1.5 ? uHand1 : uHand;                        // when it arrives
+      alpha *= 1.0 - aMeta.y * smoothstep(handOut.x, handOut.y, px);       // a finer layer takes over...
+      if (aMeta.w > 0.0) alpha *= aOwn * smoothstep(handIn.x, handIn.y, px * aMeta.w);   // ...exactly as the coarser one fades
+      else alpha *= smoothstep(0.8, 2.6, px);                         // too small to matter
+      if (alpha < 0.004 || mv.z > -0.05) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; return; }
+
+      float rate = mix(14.0, 0.18, e) + crest * 3.0;            // digits on the crest count
+      vDigit = mod(aMeta.z + floor(uTime * rate + aInfo.y * 10.0) + flip * 7.0, 10.0);   // covered digits re-write
+      vAlpha = alpha; vLum = lum; vColor = aColor;
+      vSize = min(px, 140.0);
+      gl_PointSize = vSize;
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: /* glsl */`
+    uniform sampler2D uDigits;
+    uniform float uDiscK;
+    varying float vAlpha; varying float vDigit; varying float vSize; varying float vLum; varying vec3 vColor;
+    void main() {
+      vec2 c = gl_PointCoord - 0.5;
+      float disc = smoothstep(0.5, 0.25, length(c)) * uDiscK;
+      float g = texture2D(uDigits, vec2((vDigit + clamp(gl_PointCoord.x, 0.02, 0.98)) / 10.0, 1.0 - gl_PointCoord.y)).r;
+      float k = smoothstep(5.5, 9.5, vSize);
+      float a = mix(disc, g, k) * vAlpha;
+      if (a < 0.01) discard;
+      gl_FragColor = vec4(vColor * min(1.0, a * 1.9), 1.0);
+    }`,
+});
+const points = new THREE.Points(geo, material);
+points.frustumCulled = false;
+scene.add(points);
+
+/* ---------- the eyelids: a sheet of digits for each upper lid ----------
+   Open, the lid is folded away under the crease. To blink, the sheet slides out from the fold
+   and down over the eye, row by row, its lash line leading; then it draws back up. Each digit
+   knows how far it sits behind the lash line (d), so its height is simply edge - d. */
+const LID_STEP = LAYERS[LAYERS.length - 1].step;
+const LP = [], LA = [], LB = [];
+EYES.forEach((eye, ei) => {
+  const xs = eye.open.map((q) => q[0]), x0 = Math.min(...xs), x1 = Math.max(...xs);
+  let row = 0;
+  for (let d = 0; d < 9; d += LID_STEP * 0.92, row++) {
+    for (let x = x0 + (row % 2) * LID_STEP * 0.5; x < x1; x += LID_STEP) {
+      const xx = x + (rnd2() - 0.5) * LID_STEP * 0.5, dd = d + (rnd2() - 0.5) * LID_STEP * 0.3;
+      const [t0, t1] = spanAt(eye.open, xx);
+      if (!isFinite(t0) || dd > t1 - t0 + 0.05) continue;
+      LP.push(xx, t0, t1 - t0);
+      LA.push(Math.max(0, dd), (xx - x0) / (x1 - x0), Math.floor(rnd2() * 10), rnd2());
+      LB.push(depth(xx, (t0 + t1) / 2) + 0.35);                        // the lid lies just over the eyeball
+    }
+  }
+});
+const lidGeo = new THREE.BufferGeometry();
+lidGeo.setAttribute('position', new THREE.Float32BufferAttribute(LP, 3));   // x, lid top, opening height (face units)
+lidGeo.setAttribute('aLd', new THREE.Float32BufferAttribute(LA, 4));        // behind-edge distance, across, digit, random
+lidGeo.setAttribute('aZ', new THREE.Float32BufferAttribute(LB, 1));
+lidGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 500);
+const lidMaterial = new THREE.ShaderMaterial({
+  uniforms: { ...uniforms, uLidStep: { value: LID_STEP } },
+  transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
+  vertexShader: /* glsl */`
+    attribute vec4 aLd; attribute float aZ;
+    uniform float uTime, uScale, uBlink, uBlinkV, uFaceH, uLidStep;
+    uniform sampler2D uLidTex; uniform vec4 uLidBox;
+    varying float vAlpha; varying float vDigit; varying float vSize; varying float vLum; varying vec3 vColor;
+    float skinAt(float x, float y, float lod) {
+      vec2 uv = vec2((x - uLidBox.x) / uLidBox.z, 1.0 - (y - uLidBox.y) / uLidBox.w);
+      return pow(textureLod(uLidTex, uv, lod).r, 1.3);
+    }
+    void main() {
+      float x = position.x, top = position.y, h = position.z, d = aLd.x, across = aLd.y;
+      float out_ = uBlink * h;                                   // how far the lid has come out of the fold
+      float y = top + out_ - d;
+      float show = smoothstep(-0.02, uLidStep * 0.8, out_ - d);  // still in the fold: hidden
+      if (uBlink < 0.002 || show < 0.01) { gl_Position = vec4(2.0); gl_PointSize = 0.0; return; }
+      // tone: the lash line along the edge, then smooth lid skin, round over the eyeball,
+      // a little darker where it comes out of the fold
+      float lash = skinAt(x, top - d * 0.8, 0.0);
+      // lid skin: the photo's lid tone lifted toward the cheek just under the eye, so the closed lid
+      // has the same brightness as the skin around it; shaded round over the eyeball
+      float skin = mix(skinAt(x, top - 2.0, 3.6), skinAt(x, top + h + 1.3, 3.4), 0.8) * mix(0.88, 1.04, sin(3.14159 * across));
+      float lum = mix(lash, skin, smoothstep(0.45, 0.85, d));
+      lum *= mix(0.8, 1.0, smoothstep(0.0, 0.7, out_ - d));
+      vec4 mv = modelViewMatrix * vec4(x - 50.0, uFaceH * 0.5 - y, aZ, 1.0);
+      float px = uLidStep * 1.18 * uScale / max(-mv.z, 0.01);
+      vAlpha = lum * show * smoothstep(0.8, 2.6, px);
+      vLum = lum;
+      vec3 tone = textureLod(uLidTex, vec2((x - uLidBox.x) / uLidBox.z, 1.0 - (top + h + 1.3 - uLidBox.y) / uLidBox.w), 3.0).rgb;
+      vColor = tone / max(max(tone.r, tone.g), max(tone.b, 0.01));
+      float rate = 0.18 + 22.0 * abs(uBlinkV) * smoothstep(1.0, 0.0, d);   // the leading rows count as they move
+      vDigit = mod(aLd.z + floor(uTime * rate + aLd.w * 10.0), 10.0);
+      vSize = min(px, 140.0);
+      gl_PointSize = vSize;
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: material.fragmentShader,
+});
+const lids = new THREE.Points(lidGeo, lidMaterial);
+lids.frustumCulled = false;
+scene.add(lids);
+
+/* ---------- shots: the whole face, the eye, the iris, the pupil ---------- */
+const eyeW = toWorld(EYE.x, EYE.y);
+const SHOTS = [
+  { t: 0,   at: [0, 0, 6],                     box: [104, FACE_H + 4], yaw: -0.16, pitch: 0.03 },
+  { t: 10,  at: [0, 0, 6],                     box: [100, FACE_H],     yaw: 0.1, pitch: 0.0 },
+  { t: 30,  at: toWorld(EYES_MID.x, EYES_MID.y), box: ZOOM_BOX1, yaw: 0.0, pitch: 0.0 },
+];
+const END = 30;
+const ease = (x) => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+function fitDistance(box) {
+  const tv = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  const w = camera.aspect < 1 && box[1] < 20 ? box[0] * 0.78 : box[0];   // tall screens: the eyes fill the width, corners at the edges
+  return Math.max(box[1] / (2 * tv), w / (2 * tv * camera.aspect));
+}
+const at = new THREE.Vector3();
+function placeCamera(t) {
+  let i = 0;
+  while (i < SHOTS.length - 2 && t > SHOTS[i + 1].t) i++;
+  const a = SHOTS[i], b = SHOTS[i + 1];
+  const zoom = i === SHOTS.length - 2;               // the long, single push into the eye
+  const raw = THREE.MathUtils.clamp((t - a.t) / (b.t - a.t), 0, 1);
+  // a steady glide: gentle start and landing, constant speed in between
+  const f = zoom ? (raw < 0.12 ? raw * raw / 0.24 : raw > 0.88 ? 0.88 - (1 - raw) * (1 - raw) / 0.24 : raw - 0.06) / 0.88 : ease(raw);
+  // aim moves onto the eye early in the push and then stays locked on it
+  const aim = zoom ? sm(0, 0.3, f) : f;
+  at.set(...a.at).lerp(new THREE.Vector3(...b.at), aim);
+  // zoom at a steady feel: interpolate the distance in log space
+  const d = Math.exp(THREE.MathUtils.lerp(Math.log(fitDistance(a.box)), Math.log(fitDistance(b.box)), f));
+  let yaw = THREE.MathUtils.lerp(a.yaw, b.yaw, f), pitch = THREE.MathUtils.lerp(a.pitch, b.pitch, f);
+  if (t > END) { yaw += Math.sin((t - END) * 0.2) * 0.015; pitch += Math.sin((t - END) * 0.27) * 0.01; }
+  camera.position.set(at.x + Math.sin(yaw) * Math.cos(pitch) * d, at.y + Math.sin(pitch) * d, at.z + Math.cos(yaw) * Math.cos(pitch) * d);
+  camera.lookAt(at);
+}
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.fov = camera.aspect < 1 ? 42 : 35;
+  camera.updateProjectionMatrix();
+  const h = renderer.getDrawingBufferSize(new THREE.Vector2()).y;
+  uniforms.uScale.value = h / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+}
+addEventListener('resize', resize);
+resize();
+
+// film grain
+(() => {
+  const c = document.getElementById('grain'), g = c.getContext('2d'), img = g.createImageData(256, 256);
+  for (let i = 0; i < img.data.length; i += 4) { const v = Math.random() * 255; img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 255; }
+  g.putImageData(img, 0, 0);
+})();
+
+/* ---------- play ---------- */
+const replay = document.getElementById('replay');
+const JUMP = Number(QS.get('t')) || 0, FREEZE = QS.has('freeze');
+let t0 = performance.now() - JUMP * 1000;
+replay.addEventListener('click', () => { t0 = performance.now(); replay.classList.remove('show'); });
+if (CUSTOM) renderer.domElement.addEventListener('click', (ev) => {
+  const p = new THREE.Vector3(ev.clientX / innerWidth * 2 - 1, 1 - ev.clientY / innerHeight * 2, 0.5).unproject(camera).sub(camera.position);
+  p.multiplyScalar(-camera.position.z / p.z).add(camera.position);
+  const f = [p.x / FACE_W + 0.5, 0.5 - p.y / FACE_H].map((v) => Math.min(0.9, Math.max(0.1, v)));
+  localStorage.setItem('focus', JSON.stringify(f)); location.reload();
+});
+requestAnimationFrame(() => document.getElementById('fade').classList.add('gone'));
+
+// a single slow-motion blink
+const BLINKS = [];                          // no blink: the eyes stay open (add a time here to blink, e.g. [END + 1.2])
+function blinkAt(t) {
+  // slow motion: the lid drifts down (0.9 s), rests closed (0.45 s), and lifts slowly (1.4 s)
+  const shape = (d) => {
+    if (d < 0) return 0;
+    if (d < 0.75) { const u = d / 0.75; return u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2; }   // lids gather speed, then meet softly
+    if (d < 0.95) return 1;                                                    // a short rest
+    if (d < 2.25) { const u = (d - 0.95) / 1.3; return 1 - (1 - Math.pow(1 - u, 3)) ; }   // lift off quickly, settle slowly
+    return 0;
+  };
+  let b = 0;
+  for (const s of BLINKS) b = Math.max(b, shape(t - s));
+  return b;
+}
+/* ---------- fireworks ---------- */
+const sky = document.getElementById('sky'), sg = sky.getContext('2d'), wish = document.getElementById('wish');
+let sparks = [], nextBurst = 0, last = 0;
+function fireworks(on, now) {
+  if (sky.width !== innerWidth || sky.height !== innerHeight) { sky.width = innerWidth; sky.height = innerHeight; }
+  wish.classList.toggle('show', on);
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (!on) { sparks = []; nextBurst = 0; sg.clearRect(0, 0, sky.width, sky.height); return; }
+  if (now > nextBurst) {
+    nextBurst = now + 300 + Math.random() * 500;
+    const x = sky.width * (0.1 + Math.random() * 0.8), y = sky.height * (0.1 + Math.random() * 0.45);
+    const hue = Math.random() * 360, power = Math.min(sky.width, sky.height) * (0.25 + Math.random() * 0.2);
+    for (let i = 0; i < 90; i++) {
+      const a = Math.random() * Math.PI * 2, v = power * (0.3 + Math.random() * 0.7);
+      sparks.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, hue: hue + Math.random() * 30, life: 1 });
+    }
+  }
+  // fade old trails without darkening the portrait underneath
+  sg.globalCompositeOperation = 'destination-out'; sg.fillStyle = 'rgba(0,0,0,0.18)'; sg.fillRect(0, 0, sky.width, sky.height);
+  sg.globalCompositeOperation = 'lighter';
+  sparks = sparks.filter((q) => (q.life -= dt * 0.7) > 0);
+  for (const q of sparks) {
+    q.vx *= 0.97; q.vy = q.vy * 0.97 + 90 * dt; q.x += q.vx * dt; q.y += q.vy * dt;
+    sg.fillStyle = `hsla(${q.hue}, 100%, 65%, ${q.life})`;
+    sg.beginPath(); sg.arc(q.x, q.y, 1 + q.life * 1.8, 0, Math.PI * 2); sg.fill();
+  }
+}
+function frame(now) {
+  const t = FREEZE ? JUMP : (now - t0) / 1000;
+  uniforms.uTime.value = now / 1000;
+  uniforms.uForm.value = sm(0.0, 9.0, t) * 1.4;              // the digits fly in and land on the face
+  uniforms.uWaveOn.value = sm(7.5, 10.5, t);                 // the wave rises once the face has formed
+  uniforms.uDilate.value = 0.08 + 0.07 * Math.sin(now / 1600);
+  uniforms.uSwirl.value = Math.sin(now / 4000) * 0.05;
+  uniforms.uBlink.value = QS.has('blink') ? Number(QS.get('blink')) : blinkAt(t);
+  // brows sink gently as the lids close, then lift a touch, softly, as the eyes open again
+  { const b = uniforms.uBlink.value, d = t - (BLINKS[0] + 1.6);
+    const lift = d > 0 && d < 2.4 ? Math.sin(Math.PI * sm(0, 2.4, d)) : 0;
+    uniforms.uBrow.value = 0; }                               // only the eyelids move
+  uniforms.uBlinkV.value = (blinkAt(t + 0.02) - blinkAt(t - 0.02)) / 0.04 / 1.7;   // lid speed, about -1..1
+  placeCamera(t);
+  if (t > END + 1.5) replay.classList.add('show');
+  renderer.render(scene, camera);
+  fireworks(t > END + 0.5, now);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+window.__face = { renderer, points, uniforms, camera, LAYERS, DIGIT_PX, RATIO, count: P.length / 3 };
+</script>
+</body>
+</html>
